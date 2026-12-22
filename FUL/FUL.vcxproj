@@ -231,8 +231,20 @@
     <ClCompile Include="src\Loader\Bypass\Bypass.cpp" />
     <ClCompile Include="src\Loader\DiscordRpc\DiscordRpc.cpp" />
     <ClCompile Include="src\Loader\Injector\LoadLibrary\LoadLibrary.cpp" />
-    <ClCompile Include="src\Loader\Injector\ManualMap\ManualMap.cpp" />
+    <ClCompile Include="src\Loader\Injector\LdrLoadDll\LdrLoadDll.cpp" />
+    <ClCompile Include="src\Loader\Injector\LoaderMethods\LoaderMethods.cpp" />
+    <ClCompile Include="src\Loader\Injector\ManualMap\ManualMap.cpp">
+      <!-- Shellcode::LibraryLoader is copied verbatim into the target process.
+           /GS (and /sdl's strict_gs_check) would emit __security_cookie /
+           __security_check_cookie references into the loader's own image,
+           which are invalid in the target and crash the remote thread. -->
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
     <ClCompile Include="src\Loader\Injector\ManualMap\Native\Native.cpp" />
+    <ClCompile Include="src\Loader\Injector\ManualMap\Native\PdbSymbols.cpp" />
+    <ClCompile Include="src\Loader\Injector\Scrambler\Scrambler.cpp" />
+    <ClCompile Include="src\Loader\Injector\Stealth\Stealth.cpp" />
     <ClCompile Include="src\Loader\Loader.cpp" />
     <ClCompile Include="src\Loader\Music\Music.cpp" />
     <ClCompile Include="src\Loader\ProfileBridge\ProfileBridge.cpp" />
@@ -263,9 +275,14 @@
     <ClInclude Include="src\Loader\Bypass\Bypass.h" />
     <ClInclude Include="src\Loader\DiscordRpc\DiscordRpc.h" />
     <ClInclude Include="src\Loader\Injector\LoadLibrary\LoadLibrary.h" />
+    <ClInclude Include="src\Loader\Injector\LdrLoadDll\LdrLoadDll.h" />
+    <ClInclude Include="src\Loader\Injector\LoaderMethods\LoaderMethods.h" />
     <ClInclude Include="src\Loader\Injector\ManualMap\ManualMap.h" />
+    <ClInclude Include="src\Loader\Injector\Scrambler\Scrambler.h" />
+    <ClInclude Include="src\Loader\Injector\Stealth\Stealth.h" />
     <ClInclude Include="src\LaunchInfo.h" />
     <ClInclude Include="src\Loader\Injector\ManualMap\Native\Native.h" />
+    <ClInclude Include="src\Loader\Injector\ManualMap\Native\PdbSymbols.h" />
     <ClInclude Include="src\Loader\Loader.h" />
     <ClInclude Include="src\Loader\Music\Music.h" />
     <ClInclude Include="src\Loader\ProfileBridge\ProfileBridge.h" />

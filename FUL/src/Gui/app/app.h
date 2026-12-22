@@ -66,14 +66,23 @@ private:
     // The persisted selections for the VAC state, the loading method and the
     // ManualMap suboption. Indices match the choiceRow widgets:
     //   m_vacMode:    0 = Unsafe (no VAC bypass), 1 = Auto, 2 = Safe (forced)
-    //   m_loadMethod: 0 = LoadLibrary, 1 = ManualMap
-    //   m_mapMode:    0 = Standard (remote thread), 1 = Ultra (thread hijack)
+    //   m_loadMethod: LoadMethod enum (LoadLib/ManualMap/LdrLoadDll/NtCreateThreadEx/ThreadHijack/APC)
+    //   m_mapMode:    0 = Standard (remote thread), 1 = Ultra (thread hijack)  [ManualMap only]
+    // Cloaking/evasion (applied where supported):
+    //   m_cloakErasePe / m_cloakFakePe / m_cloakHideModule / m_cloakHideThread
+    //   m_scramblePe / m_staticTls (ManualMap static TLS via ntdll PDB symbols)
     // restoreSecureMode() loads them (launch arguments win over stored values),
     // persistSecureMode() saves them on every change, and applySecureMode()
     // mirrors them into the LaunchInfo right before a launch starts.
     int m_vacMode = 1;
-    int m_loadMethod = 1;
-    int m_mapMode = 0;
+    int m_loadMethod = 1; // LoadMethod::ManualMap
+    int m_mapMode = 0;    // 0=Standard, 1=Ultra (thread hijack) - ManualMap only
+    bool m_cloakErasePe = true;
+    bool m_cloakFakePe = false;
+    bool m_cloakHideModule = false;
+    bool m_cloakHideThread = false;
+    bool m_scramblePe = false;
+    bool m_staticTls = false;
 
     void restoreSecureMode();
     void applySecureMode(LaunchInfo& info) const;

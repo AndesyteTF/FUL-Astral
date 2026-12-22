@@ -1,5 +1,8 @@
 #include "ManualMap.h"
 #include "Native/Native.h"
+#include "Native/PdbSymbols.h"
+#include "../Stealth/Stealth.h"
+#include "../Scrambler/Scrambler.h"
 #include "../../../Utils/FULVM.h"
 
 #include <tlhelp32.h>
@@ -34,12 +37,13 @@ struct ManualMapData
 	TLoadLibraryA* FnLoadLibraryA;
 	TGetProcAddress* FnGetProcAddress;
 	TRtlInsertInvertedFunctionTable* FnIIFT;
+	PVOID FnRtlAddFunctionTable;
+	PVOID FnLdrpHandleTlsData;
 };
 
 // Options
 constexpr bool HANDLE_TLS = true;
 constexpr bool ENABLE_EXCEPTIONS = true;
-constexpr bool ERASE_PEH = true;
 constexpr bool CLEAR_SECTIONS = true;
 constexpr bool ADJUST_PROTECTION = true;
 
@@ -172,7 +176,11 @@ namespace
 #pragma runtime_checks( "", off )
 namespace Shellcode
 {
-	void __stdcall LibraryLoader(ManualMapData* pData)
+	// safebuffers: this code is copied verbatim into the target and must stay
+	// position-independent. /GS would otherwise emit a __security_cookie load
+	// and a __security_check_cookie call that reference the loader's own image
+	// (invalid in the target) and crash the remote thread on entry/exit.
+	void __declspec(safebuffers) __stdcall LibraryLoader(ManualMapData* pData)
 	{
 		if (!pData)
 		{
@@ -234,6 +242,7 @@ namespace Shellcode
 
 		// Resolve imports
 		const auto importData = optHeader->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		const auto tlsData = optHeader->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
 		if (importData.Size)
 		{
 			const auto* pImportDescr = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(pBase + importData.VirtualAddress);
@@ -262,10 +271,81 @@ namespace Shellcode
 			}
 		}
 
+		// Exception support (register unwind info before TLS/DllMain).
+		// Prefer the private RtlInsertInvertedFunctionTable when exported; on
+		// modern Windows builds it is not, so fall back to the exported
+		// RtlAddFunctionTable with the image's .pdata table. Without one of
+		// these, any SEH/VEH exception raised inside DllMain cannot unwind and
+		// the target process dies (e.g. 0xC0000005).
+		if (ENABLE_EXCEPTIONS)
+		{
+			if (pRtlInsertInvertedFunctionTable)
+			{
+				pRtlInsertInvertedFunctionTable(pBase, optHeader->SizeOfImage);
+			}
+			else if (pData->FnRtlAddFunctionTable)
+			{
+				const auto excData = optHeader->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+				if (excData.Size && excData.VirtualAddress)
+				{
+					using TRtlAddFunctionTable = BOOLEAN(NTAPI*)(PRUNTIME_FUNCTION, DWORD, DWORD64);
+					reinterpret_cast<TRtlAddFunctionTable>(pData->FnRtlAddFunctionTable)(
+						reinterpret_cast<PRUNTIME_FUNCTION>(pBase + excData.VirtualAddress),
+						excData.Size / sizeof(RUNTIME_FUNCTION),
+						reinterpret_cast<DWORD64>(pBase));
+				}
+			}
+		}
+
+		// Static TLS: register a synthetic LDR_DATA_TABLE_ENTRY so ntdll allocates
+		// a TLS slot and copies the image's .tls template for all threads. Optional
+		// (only populated when the user enabled StaticTLS); TLS callbacks still run.
+		if (pData->FnLdrpHandleTlsData && tlsData.Size)
+		{
+			// x64 LDR_DATA_TABLE_ENTRY subset used by LdrpHandleTlsData.
+			struct FakeUnicodeString
+			{
+				USHORT Length;
+				USHORT MaximumLength;
+				ULONG Pad;
+				PVOID Buffer;
+			};
+			struct FakeLdrEntry
+			{
+				LIST_ENTRY InLoadOrderLinks;
+				LIST_ENTRY InMemoryOrderLinks;
+				LIST_ENTRY InInitializationOrderLinks;
+				PVOID DllBase;
+				PVOID EntryPoint;
+				ULONG SizeOfImage;
+				FakeUnicodeString FullDllName;
+				FakeUnicodeString BaseDllName;
+				ULONG Flags;
+				USHORT ObsoleteLoadCount;
+				USHORT TlsIndex;
+				LIST_ENTRY HashLinks;
+				ULONG TimeDateStamp;
+			};
+			FakeLdrEntry entry;
+			// Manual zero (no CRT memset call from position-independent shellcode).
+			auto* raw = reinterpret_cast<volatile BYTE*>(&entry);
+			for (size_t i = 0; i < sizeof(entry); ++i) raw[i] = 0;
+
+			entry.DllBase = pBase;
+			entry.EntryPoint = pBase + optHeader->AddressOfEntryPoint;
+			entry.SizeOfImage = optHeader->SizeOfImage;
+			entry.InLoadOrderLinks.Flink = entry.InLoadOrderLinks.Blink = &entry.InLoadOrderLinks;
+			entry.InMemoryOrderLinks.Flink = entry.InMemoryOrderLinks.Blink = &entry.InMemoryOrderLinks;
+			entry.InInitializationOrderLinks.Flink = entry.InInitializationOrderLinks.Blink = &entry.InInitializationOrderLinks;
+			entry.HashLinks.Flink = entry.HashLinks.Blink = &entry.HashLinks;
+
+			using TLdrpHandleTlsData = NTSTATUS(NTAPI*)(FakeLdrEntry*);
+			reinterpret_cast<TLdrpHandleTlsData>(pData->FnLdrpHandleTlsData)(&entry);
+		}
+
 		// Handle TLS callbacks
 		if (HANDLE_TLS)
 		{
-			const auto tlsData = optHeader->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
 			if (tlsData.Size)
 			{
 				const auto* pTLS = reinterpret_cast<IMAGE_TLS_DIRECTORY*>(pBase + tlsData.VirtualAddress);
@@ -279,22 +359,13 @@ namespace Shellcode
 			}
 		}
 
-		// Exception support
-		if (ENABLE_EXCEPTIONS)
-		{
-			if (pRtlInsertInvertedFunctionTable)
-			{
-				pRtlInsertInvertedFunctionTable(pBase, optHeader->SizeOfImage);
-			}
-		}
-
 		// Invoke original entry point
 		pDllMain(reinterpret_cast<HINSTANCE>(pBase), DLL_PROCESS_ATTACH, nullptr);
 
 		pData->Result = MapResult::Success;
 	}
 
-	DWORD __stdcall Stub() { return 0; }
+	DWORD __declspec(safebuffers) __stdcall Stub() { return 0; }
 }
 #pragma runtime_checks( "", restore )
 
@@ -447,14 +518,28 @@ static Binary BuildHijackStub(BYTE* pMapData, BYTE* pLoader, BYTE* pContext, con
 	return stub;
 }
 
-bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hijackThread)
+bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hijackThread,
+	const CloakOptions& cloak, bool staticTls)
 {
 	DWORD flOldProtect = 0;
 
 	Log::Info("MM: thread hijacking {}", hijackThread ? "enabled (Ultra)" : "disabled (Standard)");
+	Log::Info("MM: cloak[erasePE={}, fakePE={}, hideThread={}, scramble={}]",
+		cloak.ErasePE, cloak.FakePE, cloak.HideThread, cloak.Scramble);
+	Log::Info("MM: static TLS {}", staticTls ? "enabled" : "disabled");
+	if (cloak.HideModule)
+		Log::Info("MM: HideModule is not applicable to manual-mapped images (not in PEB loader lists)");
+
+	// Optional PE scrambling operates on a private copy so the on-disk DLL stays untouched.
+	Binary imageCopy = binary;
+	if (cloak.Scramble)
+	{
+		if (!Scrambler::Scramble(imageCopy))
+			Log::Warn("MM: PE scrambling was skipped (invalid image)");
+	}
 
 	// Retrieve the file headers (VM'd PE parse, unmarked checks around it)
-	const MmImageInfo imageInfo = image_parse_core(binary);
+	const MmImageInfo imageInfo = image_parse_core(imageCopy);
 	if (!imageInfo.nt)
 	{
 		throw std::invalid_argument("The file is not a valid PE");
@@ -496,12 +581,31 @@ bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hi
 	// Init manual map data. Result starts as Pending: it is flipped to Running
 	// by the hijack stub (proving the hijack took), and to Success/NoData by
 	// the target-side loader.
+	// Static TLS only matters when the payload actually has a TLS directory;
+	// skip the PDB download entirely otherwise (even if the toggle is on).
+	const bool payloadHasTls = optHeader->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+		optHeader->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size != 0;
+	const PVOID pLdrpHandleTlsData = (staticTls && payloadHasTls)
+		? reinterpret_cast<PVOID>(NativeSymbols::ResolveLdrpHandleTlsData())
+		: nullptr;
+	if (staticTls && !payloadHasTls)
+		Log::Info("MM: StaticTLS enabled but payload has no TLS directory; skipping symbol resolution");
+	if (staticTls && payloadHasTls && !pLdrpHandleTlsData)
+		Log::Warn("MM: StaticTLS enabled but ntdll!LdrpHandleTlsData could not be resolved; continuing with TLS callbacks only");
+
+	// Exported fallback for unwind registration when the private
+	// RtlInsertInvertedFunctionTable is not available on this Windows build.
+	const PVOID pRtlAddFunctionTable = reinterpret_cast<PVOID>(
+		GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAddFunctionTable"));
+
 	const ManualMapData mapData{
 		.ImageBase = pTargetBase,
 		.Result = MapResult::Pending,
 		.FnLoadLibraryA = LoadLibraryA,
 		.FnGetProcAddress = GetProcAddress,
-		.FnIIFT = Native::GetRtlInsertInvertedFunctionTable()
+		.FnIIFT = Native::GetRtlInsertInvertedFunctionTable(),
+		.FnRtlAddFunctionTable = pRtlAddFunctionTable,
+		.FnLdrpHandleTlsData = pLdrpHandleTlsData
 	};
 
 	// Write sections
@@ -787,6 +891,8 @@ bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hi
 					pHijackBlock = hBlock;
 					hLoaderThread = candidate;
 					ownsLoaderThread = owns;
+					if (cloak.HideThread)
+						Stealth::HideThreadFromDebugger(candidate);
 					Log::Info("MM: Hijacked a target thread @ {:p}", static_cast<void*>(hBlock));
 					break;
 				}
@@ -848,6 +954,9 @@ bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hi
 			VirtualFreeEx(hTarget, pTargetBase, 0, MEM_RELEASE);
 			throw std::runtime_error("Failed to create the remote thread");
 		}
+
+		if (cloak.HideThread)
+			Stealth::HideThreadFromDebugger(hThread);
 
 		// Wait for the library loader
 		Log::Info("MM: Waiting for target thread...");
@@ -937,8 +1046,17 @@ bool MM::Inject(HANDLE hTarget, const Binary& binary, HANDLE mainThread, bool hi
 		}
 	}
 
-	// (Optional) Clear PE header
-	if (ERASE_PEH)
+	// (Optional) Clear or spoof the PE header with ntdll's PE header.
+	if (cloak.FakePE)
+	{
+		if (!Stealth::FakeRemotePE(hTarget, reinterpret_cast<uintptr_t>(pTargetBase), optHeader->SizeOfHeaders))
+		{
+			Log::Warn("MM: Failed to fake PE header from ntdll");
+			if (cloak.ErasePE && !EraseMemory(hTarget, pTargetBase, optHeader->SizeOfHeaders))
+				Log::Warn("MM: Failed to erase PE header");
+		}
+	}
+	else if (cloak.ErasePE)
 	{
 		Log::Info("MM: Erasing PE header...");
 

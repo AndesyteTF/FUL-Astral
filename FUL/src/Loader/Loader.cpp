@@ -4,7 +4,9 @@
 #include "Zip/Zip.h"
 #include "Bypass/Bypass.h"
 #include "Injector/LoadLibrary/LoadLibrary.h"
+#include "Injector/LoaderMethods/LoaderMethods.h"
 #include "Injector/ManualMap/ManualMap.h"
+#include "Injector/Scrambler/Scrambler.h"
 #include "../Utils/Utils.h"
 #include "../../resource.h"
 #include "../Utils/FULVM.h"
@@ -709,15 +711,15 @@ Binary GetBinary(const LaunchInfo& launchInfo)
 	return binary;
 }
 
-void Loader::Run(const LaunchInfo& launchInfo)
+void Loader::Run(const LaunchInfo& launchInfo, const PhaseCallback& onPhase)
 {
-	if (launchInfo.UseLL)
+	if (launchInfo.Method == LoadMethod::ManualMap)
 	{
-		Debug(launchInfo);
+		Load(launchInfo, onPhase);
 	}
 	else
 	{
-		Load(launchInfo);
+		Debug(launchInfo, onPhase);
 	}
 }
 
@@ -811,8 +813,12 @@ bool Loader::Load(const LaunchInfo& launchInfo, const Loader::PhaseCallback& onP
 		}
 
 		// Inject the binary
-		Log::Info("Manual mapping {:d} bytes...", binary.size());
-		const bool injected = MM::Inject(hGame, binary, nullptr, launchInfo.HijackThread);
+		const bool hijack = (launchInfo.Method == LoadMethod::ManualMap) && launchInfo.HijackThread;
+		Log::Info("Manual mapping {:d} bytes ({}... staticTls={}, cloak[erase={},fakePE={},hideThread={},scramble={}])",
+			binary.size(), hijack ? "Ultra / thread hijack" : "Standard / remote thread",
+			launchInfo.StaticTls, launchInfo.Cloak.ErasePE, launchInfo.Cloak.FakePE,
+			launchInfo.Cloak.HideThread, launchInfo.Cloak.Scramble);
+		const bool injected = MM::Inject(hGame, binary, nullptr, hijack, launchInfo.Cloak, launchInfo.StaticTls);
 		CloseHandle(hGame);
 
 		if (!injected)
@@ -865,71 +871,61 @@ bool Loader::Debug(const LaunchInfo& launchInfo, const Loader::PhaseCallback& on
 
 	if (onPhase) { onPhase(Phase::Loading); }
 
-	// LoadLibrary requires a file on disk: resolve the binary and stash it in %TEMP%
-	std::wstring dllPath = launchInfo.File;
-	if (dllPath.empty())
+	// Stage the payload to disk for the selected loader-based method.
+	Binary binary = GetBinary(launchInfo);
+	if (!binary_validate_core(binary))
 	{
-		Binary binary;
-		if (!launchInfo.URL.empty())
-		{
-			Log::Info(L"Downloading '{}'...", launchInfo.URL);
-			try { binary = Web::DownloadFile(launchInfo.URL); }
-			catch (const std::exception& ex) { Log::Error("Download failed: {}", ex.what()); }
-			if (binary.empty())
-			{
-				if (launchInfo.NoLocalFallback)
-				{
-					Log::Error("Remote download failed and no local fallback is allowed for this entry");
-				}
-				else
-				{
-					Log::Warn("Remote download failed, trying the selected local payload");
-					binary = GetBundledDll(launchInfo);
-				}
-			}
-		}
-		else
-		{
-			try { binary = GetBundledDll(launchInfo); }
-			catch (const std::exception& ex) { Log::Error("Failed to load bundled payload: {}", ex.what()); }
-		}
-
-		// Unpack ZIP payloads (GitHub Actions artifacts etc.)
-		if (binary.size() >= sizeof(IMAGE_DOS_HEADER))
-		{
-			const auto dosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(binary.data());
-			if (dosHeader->e_magic == ZIP_SIGNATURE)
-			{
-				Log::Info("Zip file detected! Unpacking...");
-				binary = Zip::UnpackFile(binary, launchInfo.DllName);
-			}
-		}
-
-		if (binary.size() < 0x1000)
-		{
-			throw std::runtime_error("Selected DLL is unavailable or invalid");
-		}
-		else
-		{
-			WCHAR tempPath[MAX_PATH];
-			if (GetTempPathW(MAX_PATH, tempPath) == 0)
-			{
-				throw std::runtime_error("Failed to get temp path");
-			}
-
-			dllPath = (std::filesystem::path(tempPath) / L"AstralMod.dll").wstring();
-			if (!Utils::WriteBinaryFile(dllPath, binary))
-			{
-				throw std::runtime_error("Failed to write binary to temp file");
-			}
-
-			Log::Info("SHA-256: {}", Utils::ComputeSHA256(binary));
-		}
+		throw std::runtime_error("Selected DLL is unavailable or invalid");
+	}
+	if (launchInfo.Cloak.Scramble)
+	{
+		if (!Scrambler::Scramble(binary))
+			Log::Warn("Loader: PE scrambling was skipped (invalid image)");
 	}
 
-	// Inject the binary
-	Log::Info(L"Running LoadLibrary with file '{}'...", dllPath);
-	const bool ok = LL::Inject(hGame, dllPath.c_str());
+	WCHAR tempPath[MAX_PATH];
+	if (GetTempPathW(MAX_PATH, tempPath) == 0)
+	{
+		throw std::runtime_error("Failed to get temp path");
+	}
+	const std::wstring dllPath = (std::filesystem::path(tempPath) / L"AstralMod.dll").wstring();
+	if (!Utils::WriteBinaryFile(dllPath, binary))
+	{
+		throw std::runtime_error("Failed to write binary to temp file");
+	}
+	Log::Info("SHA-256: {}", Utils::ComputeSHA256(binary));
+
+	const auto cloak = launchInfo.Cloak;
+	bool ok = false;
+	switch (launchInfo.Method)
+	{
+	case LoadMethod::LoadLib:
+		Log::Info(L"Running LoadLibrary with file '{}'...", dllPath);
+		ok = LoaderMethods::LoadLibraryMethod(hGame, dllPath, cloak);
+		break;
+	case LoadMethod::LdrLoadDll:
+		Log::Info(L"Running LdrLoadDll with file '{}'...", dllPath);
+		ok = LoaderMethods::LdrLoadDll(hGame, dllPath, cloak);
+		break;
+	case LoadMethod::NtCreateThreadEx:
+		Log::Info(L"Running NtCreateThreadEx with file '{}'...", dllPath);
+		ok = LoaderMethods::NtCreateThreadEx(hGame, dllPath, cloak);
+		break;
+	case LoadMethod::ThreadHijack:
+		Log::Info(L"Running ThreadHijack with file '{}'...", dllPath);
+		ok = LoaderMethods::ThreadHijack(hGame, dllPath, cloak);
+		break;
+	case LoadMethod::APC:
+		Log::Info(L"Running APC with file '{}'...", dllPath);
+		ok = LoaderMethods::APC(hGame, dllPath, cloak);
+		break;
+	case LoadMethod::ManualMap:
+	default:
+		Log::Warn("Loader: unexpected method in loader-based path, using LoadLibrary");
+		ok = LoaderMethods::LoadLibraryMethod(hGame, dllPath, cloak);
+		break;
+	}
+
 	if (onPhase) { onPhase(Phase::Done); }
 	return ok;
 }

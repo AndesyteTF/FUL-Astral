@@ -22,8 +22,11 @@ static const char* PhaseName(Loader::Phase phase) {
 void InjectFlow::start(const LaunchInfo& info) {
     if (m_thread.joinable()) return;
 
-    Log::Info("Inject: flow started (useLL = {}, secure = {}, nobypass = {}, hijack = {}, silent = {})",
-              info.UseLL, info.Secure, info.NoBypass, info.HijackThread, info.Silent);
+    Log::Info("Inject: flow started (method = {}, secure = {}, nobypass = {}, hijack = {}, staticTls = {}, "
+              "cloak[erase={},fakePE={},hide={},hideThread={},scramble={}], silent = {})",
+              static_cast<int>(info.Method), info.Secure, info.NoBypass, info.HijackThread, info.StaticTls,
+              info.Cloak.ErasePE, info.Cloak.FakePE, info.Cloak.HideModule, info.Cloak.HideThread,
+              info.Cloak.Scramble, info.Silent);
 
     m_thread = std::thread([this, info]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -41,10 +44,8 @@ void InjectFlow::start(const LaunchInfo& info) {
         };
 
         try {
-            const bool ok = info.UseLL
-                ? Loader::Debug(info, onPhase)
-                : Loader::Load(info, onPhase);
-            Log::Info("Inject: flow finished (ok = {})", ok);
+            Loader::Run(info, onPhase);
+            Log::Info("Inject: flow finished");
         } catch (const std::exception& ex) {
             Log::Error("Inject: flow failed: {}", ex.what());
             strncpy_s(m_error, sizeof(m_error), ex.what(), _TRUNCATE);

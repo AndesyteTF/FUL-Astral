@@ -68,9 +68,6 @@ struct BuiltinSoftware {
     bool hasFreetype;
 };
 
-// Use this to insert your own extra softwares, I know I left my softwares here on purpose
-// AstralMod DLL URLs are public anyway, Have fun with it
-
 static const BuiltinSoftware kExtraSoftware[] = {
     { "AstralMod OFFLINE", // Title
       "OFFLINED", // Version
@@ -347,30 +344,55 @@ void App::restoreSecureMode() {
     m_vacMode = (int)Utils::GetSettingDWord("VACMode", 1);
     m_loadMethod = (int)Utils::GetSettingDWord("LoadMethod", 1);
     m_mapMode = (int)Utils::GetSettingDWord("MapMode", 0);
+    m_cloakErasePe = Utils::GetSettingDWord("CloakErasePE", 1) != 0;
+    m_cloakFakePe = Utils::GetSettingDWord("CloakFakePE", 0) != 0;
+    m_cloakHideModule = Utils::GetSettingDWord("CloakHideModule", 0) != 0;
+    m_cloakHideThread = Utils::GetSettingDWord("CloakHideThread", 0) != 0;
+    m_scramblePe = Utils::GetSettingDWord("CloakScramble", 0) != 0;
+    m_staticTls = Utils::GetSettingDWord("StaticTls", 0) != 0;
 
     if (m_vacMode < 0 || m_vacMode > 2) m_vacMode = 1;
-    if (m_loadMethod < 0 || m_loadMethod > 1) m_loadMethod = 1;
+    if (m_loadMethod < 0 || m_loadMethod > (int)LoadMethod::APC) m_loadMethod = (int)LoadMethod::ManualMap;
     if (m_mapMode < 0 || m_mapMode > 1) m_mapMode = 0;
+    // ErasePE/FakePE are mutually exclusive; normalize any legacy both-on state.
+    if (m_cloakFakePe) m_cloakErasePe = false;
 
     if (m_launch.NoBypass) m_vacMode = 0;
     else if (m_launch.Secure) m_vacMode = 2;
-    if (m_launch.UseLL) m_loadMethod = 0;
+    if (m_launch.UseLL) m_loadMethod = (int)LoadMethod::LoadLib;
 
     applySecureMode(m_launch);
-    Log::Info("App: secure mode restored (vac = {}, loading = {}, map = {})", m_vacMode, m_loadMethod, m_mapMode);
+    Log::Info("App: secure mode restored (vac = {}, loading = {}, map = {}, erasePe = {}, fakePe = {}, "
+              "hideMod = {}, hideThread = {}, scramble = {}, staticTls = {})",
+              m_vacMode, m_loadMethod, m_mapMode, m_cloakErasePe, m_cloakFakePe,
+              m_cloakHideModule, m_cloakHideThread, m_scramblePe, m_staticTls);
 }
 
 void App::applySecureMode(LaunchInfo& info) const {
     info.NoBypass = m_vacMode == 0;
     info.Secure = m_vacMode == 2;
-    info.UseLL = m_loadMethod == 0;
-    info.HijackThread = m_loadMethod == 1 && m_mapMode == 1;
+    info.Method = static_cast<LoadMethod>((std::clamp)(m_loadMethod, 0, (int)LoadMethod::APC));
+    info.UseLL = info.Method == LoadMethod::LoadLib; // legacy compat
+    // "Ultra" only enables thread hijack for ManualMap.
+    info.HijackThread = (info.Method == LoadMethod::ManualMap) && (m_mapMode == 1);
+    info.StaticTls = (info.Method == LoadMethod::ManualMap) && m_staticTls;
+    info.Cloak.ErasePE = m_cloakErasePe;
+    info.Cloak.FakePE = m_cloakFakePe;
+    info.Cloak.HideModule = m_cloakHideModule;
+    info.Cloak.HideThread = m_cloakHideThread;
+    info.Cloak.Scramble = m_scramblePe;
 }
 
 void App::persistSecureMode() const {
     Utils::SetSettingDWord("VACMode", (DWORD)m_vacMode);
     Utils::SetSettingDWord("LoadMethod", (DWORD)m_loadMethod);
     Utils::SetSettingDWord("MapMode", (DWORD)m_mapMode);
+    Utils::SetSettingDWord("CloakErasePE", m_cloakErasePe ? 1u : 0u);
+    Utils::SetSettingDWord("CloakFakePE", m_cloakFakePe ? 1u : 0u);
+    Utils::SetSettingDWord("CloakHideModule", m_cloakHideModule ? 1u : 0u);
+    Utils::SetSettingDWord("CloakHideThread", m_cloakHideThread ? 1u : 0u);
+    Utils::SetSettingDWord("CloakScramble", m_scramblePe ? 1u : 0u);
+    Utils::SetSettingDWord("StaticTls", m_staticTls ? 1u : 0u);
 }
 
 void App::ensureSettingsLoaded() {
@@ -646,9 +668,22 @@ void App::launch() {
 
     const char* vacName = m_launch.NoBypass ? "unsafe (VAC not bypassed)"
         : (m_launch.Secure ? "safe (VACSAFE forced)" : "auto (VACSAFE when needed)");
-    const char* loadName = m_launch.UseLL ? "LoadLibrary"
-        : (m_launch.HijackThread ? "ManualMap ultra (thread hijack)" : "ManualMap standard");
-    Log::Info("App: launch pressed (selection '{}', cpu {}, freetype {}, vac {}, {})", entry.name, cpu, freetype ? 1 : 0, vacName, loadName);
+    auto methodName = [](const LaunchInfo& li) -> const char* {
+        switch (li.Method) {
+        case LoadMethod::LoadLib:     return "LoadLibrary";
+        case LoadMethod::ManualMap:       return li.HijackThread ? "ManualMap ultra (thread hijack)" : "ManualMap standard";
+        case LoadMethod::LdrLoadDll:      return "LdrLoadDll";
+        case LoadMethod::NtCreateThreadEx:return "NtCreateThreadEx";
+        case LoadMethod::ThreadHijack:    return "ThreadHijack (LoadLibrary)";
+        case LoadMethod::APC:             return "APC (LoadLibrary)";
+        default:                          return "ManualMap";
+        }
+    };
+    Log::Info("App: launch pressed (selection '{}', cpu {}, freetype {}, vac {}, {}, staticTls={}, "
+              "cloak[erase={},fakePE={},hide={},hideThread={},scramble={}])",
+              entry.name, cpu, freetype ? 1 : 0, vacName, methodName(m_launch), m_launch.StaticTls,
+              m_launch.Cloak.ErasePE, m_launch.Cloak.FakePE, m_launch.Cloak.HideModule,
+              m_launch.Cloak.HideThread, m_launch.Cloak.Scramble);
 
     // The single music track keeps looping through the launch.
     Music::PlayLaunch();
@@ -1153,8 +1188,8 @@ void App::screenProduct(const Rect& panel, float alpha) {
 
     // ---- Release mode / Secure mode ----
     const float labelW = 84.f;
-    const float optH = 26.f;
-    const float optGap = 8.f;
+    const float optH = 24.f;
+    const float optGap = 6.f;
     const float rowsX = right.x + labelW + 8.f;
     const float rowsW = right.r() - rowsX;
     const Col rowLabelCol = Col::hex(0xFFFFFF, 0.42f * alpha);
@@ -1210,16 +1245,17 @@ void App::screenProduct(const Rect& panel, float alpha) {
             nextY = ftRow.b() + optGap;
         }
 
-        nextY += 6.f;
+        nextY += 4.f;
     }
 
     ui::text(fonts().body, Rect(right.x, nextY, right.w, 12.f), "SECURE MODE",
              Col::hex(0xFFFFFF, 0.42f * alpha), AlignH::Left, AlignV::Middle);
-    nextY += 20.f;
+    nextY += 12.f;
 
     Rect vacRowActual(rowsX, nextY, rowsW, optH);
     Rect loadRowActual(rowsX, vacRowActual.b() + optGap, rowsW, optH);
     Rect mapRowActual(rowsX, loadRowActual.b() + optGap, rowsW, optH);
+    Rect cloakRowActual(rowsX, mapRowActual.b() + optGap, rowsW, optH);
 
     ui::text(fonts().body, Rect(right.x, vacRowActual.y, labelW, optH), "VAC STATE", rowLabelCol,
              AlignH::Right, AlignV::Middle);
@@ -1234,23 +1270,76 @@ void App::screenProduct(const Rect& panel, float alpha) {
         persistSecureMode();
     }
 
-    static const char* kLoadLabels[2] = { "LoadLibrary", "ManualMap" };
-    const int load = choiceRow("product.load", loadRowActual, kLoadLabels, 2, m_loadMethod, nullptr, alpha);
+    static const char* kLoadLabels[6] = { "LoadLib", "Manual", "LdrLoad", "NtCreate", "Hijack", "APC" };
+    const int load = choiceRow("product.load", loadRowActual, kLoadLabels, 6, m_loadMethod, nullptr, alpha);
     if (load >= 0 && load != m_loadMethod) {
         m_loadMethod = load;
         persistSecureMode();
     }
 
-    const float mapT = anim(id("product.mapopts"), 0, m_loadMethod == 1 ? 1.f : 0.f, 12.f);
+    const bool isManual = (m_loadMethod == (int)LoadMethod::ManualMap);
+    const float mapT = anim(id("product.mapopts"), 0, isManual ? 1.f : 0.f, 12.f);
     if (mapT > 0.004f) {
-        ui::text(fonts().body, Rect(right.x, mapRowActual.y, labelW, optH), "MANUALMAP",
+        const float gap = 4.f;
+        const float slideY = (1.f - mapT) * 6.f;
+
+        // ManualMap suboption (Standard/Ultra), PE scramble and opt-in static TLS.
+        ui::text(fonts().body, Rect(right.x, mapRowActual.y, labelW, optH), "MAP/EVASION",
                  Col::hex(0xFFFFFF, 0.42f * alpha * mapT), AlignH::Right, AlignV::Middle);
+
+        auto drawToggle = [&](const char* widName, const char* label, bool* value, const Rect& r) {
+            Rect box(r.x, r.y + slideY, r.w, r.h);
+            const uint32_t wid = id(widName);
+            const bool over = hovered(wid, box);
+            if (clicked(wid, box)) { *value = !*value; persistSecureMode(); }
+            const float hoverT = core::easeOutCubic(anim(wid, 0, over ? 1.f : 0.f, 15.f));
+            const float selT = core::easeOutCubic(anim(wid, 2, *value ? 1.f : 0.f, 18.f));
+            const float glow = (std::max)(hoverT, selT);
+            const Col accent = *value ? t.focus : Col::hex(0x777777);
+            dl().rect(box, Col::hex(0x141414, 0.72f * alpha * mapT), 7.f);
+            if (selT > 0.004f) dl().gradientHMasked(box, accent.alpha(0.14f * selT * alpha * mapT), accent.alpha(0.30f * selT * alpha * mapT), box, 7.f);
+            dl().border(box.shrink(0.5f), accent.alpha((0.10f + 0.45f * hoverT + 0.40f * selT) * alpha * mapT), 1.f, 6.5f);
+            ui::text(fonts().body, box, label, t.text.alpha((0.55f + 0.45f * glow) * alpha * mapT), AlignH::Center, AlignV::Middle);
+        };
+
+        const float mapW = mapRowActual.w * 0.40f;
+        const float togW = (mapRowActual.w - mapW - gap * 2.f) * 0.5f;
         static const char* kMapLabels[2] = { "Standard", "Ultra" };
-        const int mapSel = choiceRow("product.mapmode", mapRowActual.offset(0.f, (1.f - mapT) * 6.f),
-                                     kMapLabels, 2, m_mapMode, nullptr, mapT);
+        const int mapSel = choiceRow("product.mapmode",
+            Rect(mapRowActual.x, mapRowActual.y + slideY, mapW, optH),
+            kMapLabels, 2, m_mapMode, nullptr, mapT);
         if (mapSel >= 0 && mapSel != m_mapMode) {
             m_mapMode = mapSel;
             persistSecureMode();
+        }
+
+        drawToggle("product.cloak.scramble", "Scramble",
+                   &m_scramblePe, Rect(mapRowActual.x + mapW + gap, mapRowActual.y, togW, optH));
+        drawToggle("product.mm.statictls", "StaticTLS",
+                   &m_staticTls, Rect(mapRowActual.x + mapW + gap * 2.f + togW, mapRowActual.y, togW, optH));
+
+        // Cloaking toggles. ErasePE and FakePE are mutually exclusive header
+        // treatments: enabling one disables the other (FakePE overlays ntdll's
+        // header, ErasePE zeroes it). Both off leaves the original header.
+        ui::text(fonts().body, Rect(right.x, cloakRowActual.y, labelW, optH), "CLOAK",
+                 Col::hex(0xFFFFFF, 0.42f * alpha * mapT), AlignH::Right, AlignV::Middle);
+        const float optW = (cloakRowActual.w - gap * 3.f) / 4.f;
+        struct Toggle { const char* name; const char* label; bool* v; };
+        Toggle toggles[4] = {
+            { "product.cloak.erase", "ErasePE", &m_cloakErasePe },
+            { "product.cloak.fakepe", "FakePE", &m_cloakFakePe },
+            { "product.cloak.hidemod", "HideMod", &m_cloakHideModule },
+            { "product.cloak.hidethread", "HideThread", &m_cloakHideThread },
+        };
+        for (int i = 0; i < 4; ++i) {
+            const bool before = *toggles[i].v;
+            drawToggle(toggles[i].name, toggles[i].label, toggles[i].v,
+                       Rect(cloakRowActual.x + i * (optW + gap), cloakRowActual.y, optW, optH));
+            if (*toggles[i].v != before && *toggles[i].v) {
+                if (i == 0) m_cloakFakePe = false;   // ErasePE on -> FakePE off
+                else if (i == 1) m_cloakErasePe = false; // FakePE on -> ErasePE off
+                persistSecureMode();
+            }
         }
     }
 
@@ -1258,15 +1347,15 @@ void App::screenProduct(const Rect& panel, float alpha) {
     const std::string who = onlined ? "Signed in as " + user :
         auth == AuthState::Guest ? "Guest: " + user : "Offline mode - using bundled build";
     const std::string updated = "Updated " + std::string(buildStamp());
-    ui::text(fonts().body, Rect(right.x, right.b() - 114.f, right.w, 16.f), who.c_str(),
+    ui::text(fonts().body, Rect(right.x, right.b() - 80.f, right.w, 14.f), who.c_str(),
              Col::hex(0xFFFFFF, 0.42f * alpha), AlignH::Left, AlignV::Middle);
-    ui::text(fonts().body, Rect(right.x, right.b() - 98.f, right.w, 16.f), updated.c_str(),
+    ui::text(fonts().body, Rect(right.x, right.b() - 66.f, right.w, 14.f), updated.c_str(),
              Col::hex(0xFFFFFF, 0.30f * alpha), AlignH::Left, AlignV::Middle);
 
     // Sidecar folder hint (small).
     {
         std::string folderHint = m_sidecarFolder.empty() ? "Sidecar folder: (not set)" : "Sidecar folder: configured";
-        ui::text(fonts().body, Rect(right.x, right.b() - 82.f, right.w, 14.f), folderHint.c_str(),
+        ui::text(fonts().body, Rect(right.x, right.b() - 52.f, right.w, 14.f), folderHint.c_str(),
                  Col::hex(0xFFFFFF, 0.24f * alpha), AlignH::Left, AlignV::Middle);
     }
 
