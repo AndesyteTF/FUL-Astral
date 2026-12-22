@@ -59,3 +59,5 @@ without them:
    am under all the covers and restrictions I had imposed on myself.
 5. An extra thank you to those who taught me everything I know now.
 6. Roy Jones Jr. for making the [Music](https://www.youtube.com/watch?v=GoCOg8ZzUfg)
+7. Orance-cpp for features from their open source [YAIL](https://github.com/orange-cpp/yail)  
+8. plisskien as a large number of features from [BlackBox](https://github.com/plisskien/BlackBox-DLL-Injector) was ported here
